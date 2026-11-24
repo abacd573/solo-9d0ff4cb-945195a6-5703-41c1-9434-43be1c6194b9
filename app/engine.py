@@ -6,12 +6,17 @@ damaged shard once, rewrites that shard's part files and replaces (never adds)
 its contributions. A partition with any unverifiable contribution is withheld.
 
 Phases per run:
-1. Scan   - unread source shards are read and their per-domain parts written.
+0. Plan   - requested rescans are validated and persisted to ``pending_rescan``
+            before any shard is read, so crashes and outages cannot lose them.
+1. Scan   - unread source shards (and shards still owed a rescan) are read and
+            their per-domain parts written.
 2. Faults - demo/test faults are applied to temporary part files.
 3. Verify - every part referenced by the manifest is hash/size/content checked.
 4. Repair - for every shard owning a damaged part, re-read *only that source*
             once and rewrite its parts.
-5. Merge  - sum verified per-shard parts into per-domain partitions.
+5. Merge  - sum verified per-shard parts into per-domain partitions. While the
+            rescan plan is non-empty the last fully published partitions are
+            kept; the new totals are published wholesale once it is empty.
 """
 
 from __future__ import annotations
@@ -234,6 +239,10 @@ class Engine:
     # -------------------------------------------------------------- internals
     def _execute(self, job: JobState, request: RunRequest, run: RunReport) -> None:
         self._validate_faults(job, request.fault_injection)
+        # Plan first: the rescan list is persisted before any shard is read, so
+        # a crash or an unreadable source cannot make the service forget which
+        # shards are still owed a fresh scan.
+        self._plan_rescan(job, request)
 
         # Persistent outage flags can also be set through the REST demo endpoints.
         for fault in request.fault_injection:
@@ -251,17 +260,17 @@ class Engine:
         job.simulated_unavailable_sources.sort(key=job.shard_ids.index)
 
         # ---- Phase 1: scan shards that have no trusted snapshot yet ---------
-        rescan = set(request.rescan_shards)
-        unknown_rescan = sorted(rescan - set(job.shard_ids))
-        if unknown_rescan:
-            raise BadRequest(
-                "rescan_shards contains shards that are not in this job: "
-                + ", ".join(unknown_rescan)
-            )
+        # Shards on the persisted rescan plan are (re)read first; shards whose
+        # saved snapshot is still trusted are reused as-is, so an interrupted
+        # rescan never re-reads what it already completed and never skips what
+        # it still owes.
+        pending = set(job.pending_rescan)
         for sid in job.shard_ids:
             state = job.shards[sid]
-            if sid in rescan:
-                self._scan_shard(job, sid, run, kind="rescan", forced=True)
+            if sid in pending:
+                if self._scan_shard(job, sid, run, kind="rescan", forced=True):
+                    job.pending_rescan.remove(sid)
+                    self.store.save_job(job)
                 continue
             if state.scan_status == ScanStatus.DONE and self._shard_manifest_trusted(job, sid):
                 continue
@@ -321,6 +330,28 @@ class Engine:
         self._finalize_status(job)
         self.store.save_job(job)
 
+    def _plan_rescan(self, job: JobState, request: RunRequest) -> None:
+        """Validate and persist the rescan plan before any shard is read.
+
+        A requested rescan is a multi-run commitment: the pending list survives
+        crashes and source outages, and later runs (including empty retry
+        requests) keep working through it until every listed shard has a fresh,
+        verified snapshot.
+        """
+
+        unknown = sorted(set(request.rescan_shards) - set(job.shard_ids))
+        if unknown:
+            raise BadRequest(
+                "rescan_shards contains shards that are not in this job: "
+                + ", ".join(unknown)
+            )
+        added = [sid for sid in request.rescan_shards if sid not in job.pending_rescan]
+        if not added:
+            return
+        job.pending_rescan.extend(added)
+        job.pending_rescan.sort(key=job.shard_ids.index)
+        self.store.save_job(job)
+
     def _validate_faults(self, job: JobState, faults: list[FaultInjection]) -> None:
         for fault in faults:
             if fault.shard_id not in job.shards:
@@ -353,8 +384,10 @@ class Engine:
             run.source_reads.append(source_read)
             run.errors.append(f"{shard_id}: {exc}")
             if forced and state.successful_reads:
-                # The requested fresh snapshot was not obtained; the parts on
-                # disk are now known-stale and must not feed a published sum.
+                # The requested fresh snapshot was not obtained. The parts on
+                # disk are known-stale, but they still verify and keep feeding
+                # the last published counts until the rescan lands (the shard
+                # stays on the persisted pending_rescan plan).
                 state.stale_parts = True
             self.store.save_job(job)
             return False
@@ -535,6 +568,9 @@ class Engine:
         state.stale_parts = False
         state.last_error_type = None
         state.last_error = None
+        if shard_id in job.pending_rescan:
+            # A successful full re-read satisfies the outstanding rescan too.
+            job.pending_rescan.remove(shard_id)
         source_read.success = True
         run.source_reads.append(source_read)
         run.source_read_counts[shard_id] = run.source_read_counts.get(shard_id, 0) + 1
@@ -550,6 +586,33 @@ class Engine:
         return [positions[sid] for sid in shard_ids]
 
     def _merge(self, job: JobState, run: RunReport) -> None:
+        candidate = self._compute_partitions(job, run)
+        if job.pending_rescan:
+            # The requested rescan has not fully landed (interrupted run or an
+            # unreadable source). Keep serving the last fully published
+            # partitions; brand-new domains are only listed as pending. The
+            # candidate is published wholesale by the run that finishes the
+            # plan, so consumers never see a half-old/half-new mix.
+            for domain, partition in candidate.items():
+                if domain not in job.partitions:
+                    partition.status = PartitionStatus.PENDING
+                    partition.total_requests = 0
+                    partition.status_5xx = 0
+                    partition.contributions = {}
+                    partition.blocked_shards = []
+                    partition.error = None
+                    partition.updated_at = None
+                    job.partitions[domain] = partition
+            run.warnings.append(
+                "rescan incomplete; keeping the last published counts until "
+                "these shards are scanned: " + ", ".join(job.pending_rescan)
+            )
+            return
+        job.partitions = candidate
+
+    def _compute_partitions(self, job: JobState, run: RunReport) -> dict[str, PartitionState]:
+        """Rebuild every partition from verified parts (the merge candidate)."""
+
         verified, damaged, known, unknown = self._evaluate_parts(job)
         if damaged:
             run.warnings.extend(f"{sid}: {err}" for sid, err in damaged.items())
@@ -558,6 +621,7 @@ class Engine:
         for domain_set in known.values():
             domains.update(domain_set)
 
+        merged: dict[str, PartitionState] = {}
         for domain in sorted(domains):
             contributions: dict[str, Contribution] = {}
             blocked: list[str] = []
@@ -580,16 +644,9 @@ class Engine:
                     # its verified-zero coverage is still trustworthy.
                     continue
 
-            partition = job.partitions.get(domain)
-            if partition is None:
-                partition = PartitionState(domain=domain)
-                job.partitions[domain] = partition
-
+            partition = PartitionState(domain=domain)
             if blocked:
                 partition.status = PartitionStatus.BLOCKED
-                partition.total_requests = 0
-                partition.status_5xx = 0
-                partition.contributions = {}
                 partition.blocked_shards = blocked
                 partition.error = (
                     "withheld: source shard(s) could not be verified for this domain: "
@@ -597,29 +654,35 @@ class Engine:
                 )
                 partition.updated_at = utcnow()
                 run.warnings.append(f"partition {domain} withheld; blocked shards: {blocked}")
-                continue
-
-            partition.status = PartitionStatus.PUBLISHED
-            partition.total_requests = sum(c.total_requests for c in contributions.values())
-            partition.status_5xx = sum(c.status_5xx for c in contributions.values())
-            partition.contributions = contributions
-            partition.blocked_shards = []
-            partition.error = None
-            partition.updated_at = utcnow()
+            else:
+                partition.status = PartitionStatus.PUBLISHED
+                partition.total_requests = sum(c.total_requests for c in contributions.values())
+                partition.status_5xx = sum(c.status_5xx for c in contributions.values())
+                partition.contributions = contributions
+                partition.updated_at = utcnow()
+            merged[domain] = partition
 
         # A previously published domain that is no longer attested by any manifest
-        # cannot be safely republished.
+        # cannot be safely republished; other leftovers are carried over as-is.
+        # Build replacement objects instead of mutating ``job.partitions``: the
+        # caller may still decide to hold publication and keep the old state.
         for domain, partition in job.partitions.items():
-            if partition.status == PartitionStatus.PUBLISHED and domain not in domains:
-                partition.status = PartitionStatus.BLOCKED
-                partition.total_requests = 0
-                partition.status_5xx = 0
-                partition.contributions = {}
-                partition.blocked_shards = [
-                    s for s in job.shard_ids if job.shards[s].scan_status != ScanStatus.DONE
-                ] or list(job.shard_ids)
-                partition.error = "withheld: no verified contribution remains for this domain"
-                partition.updated_at = utcnow()
+            if domain in merged:
+                continue
+            if partition.status == PartitionStatus.PUBLISHED:
+                merged[domain] = PartitionState(
+                    domain=domain,
+                    status=PartitionStatus.BLOCKED,
+                    blocked_shards=[
+                        s for s in job.shard_ids if job.shards[s].scan_status != ScanStatus.DONE
+                    ]
+                    or list(job.shard_ids),
+                    error="withheld: no verified contribution remains for this domain",
+                    updated_at=utcnow(),
+                )
+            else:
+                merged[domain] = partition
+        return merged
 
     def _evaluate_parts(
         self, job: JobState
@@ -643,9 +706,10 @@ class Engine:
                 unknown.append(sid)
                 continue
             if job.shards[sid].stale_parts:
-                # A forced rescan failed after a previous good read. Whatever is
-                # on disk no longer reflects the requested snapshot, so the
-                # shard's domains are withheld until a successful rescan.
+                # Defensive: a failed forced rescan keeps the shard on the
+                # persisted pending_rescan plan, and a non-empty plan holds
+                # publication before this candidate is ever committed. If state
+                # was rewound externally, still refuse to merge stale parts.
                 damaged[sid] = "part files are stale after a failed rescan"
                 continue
             shard_ok: dict[str, PartRecord] = {}
@@ -666,7 +730,11 @@ class Engine:
         published = [p for p in job.partitions.values() if p.status == PartitionStatus.PUBLISHED]
         blocked = [p for p in job.partitions.values() if p.status == PartitionStatus.BLOCKED]
         failed_shards = [s for s in job.shard_ids if job.shards[s].scan_status != ScanStatus.DONE]
-        if failed_shards:
+        if job.pending_rescan:
+            # A requested rescan has not fully landed: never report completion
+            # while fresh scans are still owed.
+            job.status = JobStatus.PARTIAL if published else JobStatus.BLOCKED
+        elif failed_shards:
             job.status = JobStatus.BLOCKED if not published else JobStatus.PARTIAL
         elif blocked:
             job.status = JobStatus.PARTIAL if published else JobStatus.BLOCKED
@@ -712,6 +780,8 @@ class Engine:
             unscanned_shards=unscanned,
             reread_shards=list(job.reread_shards),
             reread_shard_numbers=job.reread_shard_numbers(),
+            rescan_incomplete=bool(job.pending_rescan),
+            pending_rescan=list(job.pending_rescan),
         )
 
     # ----------------------------------------------------------------- locks

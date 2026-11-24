@@ -14,7 +14,12 @@ It is built for the operational cases in the brief:
   never adds a second one;
 * if the source shard is itself unreadable, its partitions are **withheld** (no
   half result is published), the run can be retried after recovery, and
-  partitions whose sources are all healthy remain queryable throughout.
+  partitions whose sources are all healthy remain queryable throughout;
+* a `rescan_shards` request (log rotation) is a **persisted plan**: if the
+  process dies mid-rescan or a source is temporarily unreadable, the last fully
+  published counts keep being served (marked `rescan_incomplete`), and later
+  empty `POST /run` requests finish exactly the remaining shards before the new
+  totals are published in one go.
 
 ---
 
@@ -65,6 +70,22 @@ To demo an unrecoverable source (partition withheld, then retried):
 9. `POST /jobs/demo-1/run` `{}` → `completed`, all totals restored and equal to
    the baseline.
 
+To demo the rescan recovery flow (log rotation + interrupted/incomplete rescan):
+
+10. `POST /jobs/demo-1/run`
+    ```json
+    {"rescan_shards": ["gw-01.log"],
+     "fault_injection": [{"shard_id": "gw-01.log", "mode": "source_unavailable"}]}
+    ```
+    → `status: partial`, `pending_rescan: ["gw-01.log"]`. The rescan plan is
+    persisted, so it survives restarts.
+11. `GET /jobs/demo-1/results` → the **previous** totals are still published,
+    now with `rescan_incomplete: true` and `pending_rescan: ["gw-01.log"]`.
+    Empty `POST /run` retries keep holding while the source is down.
+12. `POST /jobs/demo-1/sources/restore` `{"all": true}`, then an **empty**
+    `POST /jobs/demo-1/run` `{}` → the persisted plan is finished (only
+    `gw-01.log` is read) and the new totals are published at once.
+
 The same sequence is scripted: `BASE_URL=http://localhost:8000 bash scripts/demo.sh`.
 
 Stop with `docker compose down` (add `-v` to also drop the work volume).
@@ -113,7 +134,13 @@ pytest -q
   `/sources/restore` is called (or the job is re-created). It is also available
   from request bodies even when the REST simulation endpoints are disabled.
 * `rescan_shards` forces a fresh read of listed shards (e.g. after log
-  rotation); their parts are replaced, never appended.
+  rotation); their parts are replaced, never appended. The list is **persisted**
+  as `pending_rescan` before any shard is read: an interrupted run or an
+  unreadable source leaves the remainder on the plan, and later runs — including
+  empty `{}` retries — keep scanning exactly the missing shards until the plan
+  is empty. While it is non-empty, `GET /results` keeps serving the last fully
+  published counts with `rescan_incomplete: true`; the new totals are published
+  in one go when the plan finishes.
 
 Run report fields relevant to the brief:
 
@@ -127,7 +154,8 @@ Run report fields relevant to the brief:
 | `warnings`, `errors` | malformed-line samples, withheld partitions, failures |
 
 `GET /jobs/{id}/results` also exposes cumulative `reread_shards` /
-`reread_shard_numbers` and `unscanned_shards`.
+`reread_shard_numbers`, `unscanned_shards`, and the rescan progress fields
+`rescan_incomplete` / `pending_rescan`.
 
 ## 4. Accepted log line shapes
 
@@ -153,6 +181,7 @@ Hosts are lower-cased and a trailing root dot is dropped; `host:port`,
 ```
 source shards (read-only, LOG_DATA_DIR)
    │  one streaming pass per shard: sha256 + per-domain counters
+   │  (rescan requests are persisted to pending_rescan before the first read)
    ▼
 parts/<shard>/<sha256(domain)>.json     temporary count files, atomic writes
    │  verify size + sha256 + JSON schema + manifest totals
@@ -161,6 +190,8 @@ repair: for each shard owning a damaged part → re-read that source once,
         rewrite all of its parts, replace its contribution
    ▼
 merge: for each domain, sum at most one contribution per shard in fixed order
+   │  pending_rescan non-empty → keep last published partitions
+   │  pending_rescan empty     → publish the recomputed totals wholesale
    ▼
 job.json (atomic) ──► GET /results
 ```
@@ -194,6 +225,13 @@ Blocked partitions are zeroed (`total_requests: 0`) and only listed under
 `blocked` with the responsible shards, so a consumer never sees a partial sum.
 Other partitions keep their previous published values.
 
+One exception to republishing: while a requested rescan is still incomplete
+(`pending_rescan` non-empty), the recomputed candidate is **not** committed at
+all — every previously published partition keeps serving its last fully
+published counts, even for shards whose old parts would now fail verification.
+The run report still lists the errors, and the new totals land atomically in
+the run that empties the plan.
+
 ### Interruption and retry
 
 * Cross-process `flock` on `jobs/<id>/.lock` plus an in-process thread lock;
@@ -202,6 +240,18 @@ Other partitions keep their previous published values.
   cleanup) leaves `status: processing`; the OS releases the lock, and the next
   `POST /run` resumes, reusing trusted shard snapshots and reporting an
   `interrupted` warning.
+* A requested rescan is persisted as `pending_rescan` **before** the first
+  shard is read, and shrunk as each rescan succeeds. A crash mid-rescan — or a
+  source that is temporarily unreadable — therefore cannot lose the plan: the
+  next empty `POST /run` reuses the shards already saved and verified, scans
+  exactly the remaining ones, and never reports `completed` while the plan is
+  non-empty.
+* While `pending_rescan` is non-empty the merge keeps the **last fully
+  published partitions** (`rescan_incomplete: true` in `/results`); domains
+  first seen in the new snapshot wait as `pending`. When the last planned shard
+  lands, the recomputed totals are published wholesale in that same run — a
+  consumer never sees a half-old/half-new mix, and a failed rescan never
+  discards the previously published counts.
 * A crash between writing a part and updating `job.json` is harmless: parts are
   content-addressed and verified, and the manifest is rewritten on the next
   successful scan.
@@ -221,7 +271,7 @@ and resolved paths must stay inside it (symlink escapes are rejected).
 
 ## 6. Verification performed
 
-* `pytest -q` → **75 passed** (unit + API + crash/retry tests).
+* `pytest -q` → **78 passed** (unit + API + crash/retry tests).
 * Live `uvicorn` run on the sample shards (`scripts/demo.sh`):
   * baseline: `api.example.com 48/3`, `cdn.shop.example.org 47/2`,
     `ledger.example.io 29/1`, `media.example.dev 9/1`, `shop.example.org 47/3`,
@@ -232,10 +282,31 @@ and resolved paths must stay inside it (symlink escapes are rejected).
     with `gw-02.log`, two unaffected domains still published;
   * repeated retry while unavailable → still withheld, no extra reads;
   * restore + retry → `completed`, identical to baseline;
+  * rescan of `gw-01.log` with the source unavailable → `status: partial`,
+    `pending_rescan: ["gw-01.log"]`, previous totals still published with
+    `rescan_incomplete: true`; restore + one empty `POST /run` → plan finished
+    (`gw-01.log` read once), `completed`;
   * extra runs → no reads, no change (idempotent).
 * Crash tests: SIGKILL of a real child process mid-run (400k-line shard) followed
   by a successful retry; state rewound to "never scanned gw-c" followed by a
   retry that reads only `gw-c.log` and lands on the exact baseline totals.
+* Rescan-recovery tests (the fixed flow):
+  * SIGKILL of a real child process **mid-rescan** (plan persisted, scan in
+    flight): after the kill, `pending_rescan` still lists the shard; a new
+    engine process + one empty `POST /run` finishes the plan and publishes the
+    rotated totals (`400_001` requests, `80_001` 5xx), reading the shard at
+    most once;
+  * reconstructed crash after 1 of 3 planned rescans: the empty retry reads
+    only the two remaining shards (`reread_shard_numbers: [2, 3]`), reuses the
+    persisted one, and reports `completed` only afterwards;
+  * rescan with an unreadable source: last published counts held
+    (`rescan_incomplete: true`), empty retries keep holding, restore + empty
+    run publishes the rotated totals in one go;
+  * domains first appearing mid-rescan stay `pending` until the plan lands.
+* Live restart drill (uvicorn SIGKILL + fresh process, same `WORK_DIR`): the
+  persisted plan survived the restart, `/results` kept serving the held counts,
+  and an empty `POST /run` after `sources/restore` completed the job with the
+  rotated totals (`api.example.com 48/3 → 50/5`).
 
 ## 7. Remaining items / limits
 
@@ -244,6 +315,12 @@ and resolved paths must stay inside it (symlink escapes are rejected).
   snapshot until a rescan is requested. Automatic detection would need mtime/size
   comparison per run; deliberately not implied, because readers may replay
   immutable archives.
+* **Held snapshots are served as-is.** While a rescan plan is incomplete,
+  `/results` returns the last fully published counts even if some underlying
+  part files are later damaged; the damage is repaired and reported, but the
+  publication only advances when the plan lands. Operators must watch
+  `rescan_incomplete` / `pending_rescan` (a permanently lost source holds the
+  old counts until the job is re-created without it).
 * **One job at a time per job id.** Concurrency is serialized by design (local
   aggregation); there is no worker queue. Different jobs *can* run concurrently.
 * **Simulation endpoints are demo-only.** They are gated by

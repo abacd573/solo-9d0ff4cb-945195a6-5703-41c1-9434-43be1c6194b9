@@ -178,6 +178,134 @@ def test_sigkill_mid_run_then_retry(env, tmp_path: Path) -> None:
     assert sum(item.total_requests for item in engine.get_results(job_id).results) == 400_000
 
 
+def test_vanished_domain_keeps_its_published_counts_while_holding(
+    client, make_job, env
+) -> None:
+    """A domain that disappears mid-rescan must not be zeroed before the plan lands."""
+
+    settings, data, _ = env
+    (data / "gw-d.log").write_text("solo.example.com 200\n", encoding="utf-8")
+    job_id = make_job(["gw-d.log", "gw-b.log"])
+    client.post(f"/jobs/{job_id}/run", json={})
+    assert {
+        item["domain"]: (item["total_requests"], item["status_5xx"])
+        for item in client.get(f"/jobs/{job_id}/results").json()["results"]
+    }["solo.example.com"] == (1, 0)
+
+    # Rotation removes solo.example.com from gw-d entirely; gw-b stays down.
+    (data / "gw-d.log").write_text("other.example.com 200\n", encoding="utf-8")
+    body = client.post(
+        f"/jobs/{job_id}/run",
+        json={
+            "rescan_shards": ["gw-d.log", "gw-b.log"],
+            "fault_injection": [{"shard_id": "gw-b.log", "mode": "source_unavailable"}],
+        },
+    ).json()
+    assert body["job"]["pending_rescan"] == ["gw-b.log"]
+
+    held = client.get(f"/jobs/{job_id}/results").json()
+    assert held["rescan_incomplete"] is True
+    published = {
+        item["domain"]: (item["total_requests"], item["status_5xx"])
+        for item in held["results"]
+    }
+    # The vanished domain keeps its last published counts while the rescan is
+    # incomplete; it must not be zeroed or blocked early.
+    assert published["solo.example.com"] == (1, 0)
+    assert "other.example.com" in held["pending"]
+    assert held["blocked"] == []
+
+    # When the plan lands, the vanished domain is withheld and the new one published.
+    client.post(f"/jobs/{job_id}/sources/restore", json={"all": True})
+    final = client.post(f"/jobs/{job_id}/run", json={}).json()
+    assert final["job"]["status"] == "partial"  # solo.example.com is now withheld
+    done = client.get(f"/jobs/{job_id}/results").json()
+    assert done["rescan_incomplete"] is False
+    published = {
+        item["domain"]: (item["total_requests"], item["status_5xx"]) for item in done["results"]
+    }
+    assert "solo.example.com" not in published
+    assert published["other.example.com"] == (1, 0)
+    assert {item["domain"] for item in done["blocked"]} == {"solo.example.com"}
+
+
+def test_sigkill_mid_rescan_then_empty_retry_finishes_the_plan(env, tmp_path: Path) -> None:
+    """SIGKILL during a requested rescan; the plan survives and an empty
+    request after the restart finishes it without re-reading completed work."""
+
+    settings, data, work = env
+    lines = "".join(
+        f"domain-{i % 7}.example.com {200 if i % 5 else 502}\n" for i in range(400_000)
+    )
+    (data / "big.log").write_text(lines, encoding="utf-8")
+    job_id = "kill-rescan-1"
+    engine = Engine(settings)
+    from app.models import JobCreateRequest
+
+    engine.create_job(JobCreateRequest(shard_ids=["big.log"], job_id=job_id))
+    first = engine.run_job(job_id, RunRequest())
+    assert first.job.status.value == "completed"
+
+    # Log rotation: one extra line for an existing domain.
+    (data / "big.log").write_text(lines + "domain-0.example.com 503\n", encoding="utf-8")
+
+    script = _write_script(
+        tmp_path,
+        f"""
+        import sys
+        sys.path.insert(0, {str(Path.cwd())!r})
+        from app.config import Settings
+        from app.engine import Engine
+        from app.models import RunRequest
+        engine = Engine(Settings(data_dir={str(settings.data_dir)!r},
+                                 work_dir={str(settings.work_dir)!r}))
+        engine.run_job({job_id!r}, RunRequest(rescan_shards=["big.log"]))
+        """,
+    )
+    env_vars = dict(os.environ, PYTHONPATH=str(Path.cwd()))
+    process = subprocess.Popen(
+        [sys.executable, "-I", str(script)],
+        env=env_vars,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(Path.cwd()),
+    )
+    # Kill once the rescan plan is persisted but the scan is likely still running.
+    deadline = time.time() + 20
+    saw_plan = False
+    while time.time() < deadline:
+        try:
+            state = json.loads((work / "jobs" / job_id / "job.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            time.sleep(0.02)
+            continue
+        if state.get("status") == "processing" and state.get("pending_rescan") == ["big.log"]:
+            saw_plan = True
+            break
+        if process.poll() is not None:
+            break
+        time.sleep(0.02)
+    process.send_signal(signal.SIGKILL)
+    process.wait(timeout=10)
+    assert saw_plan, "rescan plan was never persisted before the process exited"
+
+    state = json.loads((work / "jobs" / job_id / "job.json").read_text())
+    assert state["status"] == "processing"
+    assert state["pending_rescan"] == ["big.log"]
+
+    # A new engine (the "restarted service") gets an empty retry request: it
+    # must finish the persisted plan and publish the rotated totals.
+    restarted = Engine(settings)
+    retry = restarted.run_job(job_id, RunRequest())
+    assert retry.job.status.value == "completed"
+    assert retry.job.pending_rescan == []
+    assert retry.run.source_read_counts.get("big.log", 0) <= 1
+    results = restarted.get_results(job_id)
+    assert results.rescan_incomplete is False
+    assert sum(item.total_requests for item in results.results) == 400_001
+    assert sum(item.status_5xx for item in results.results) == 400_000 // 5 + 1
+
+
 def test_flock_blocks_a_second_engine_process(env, make_job, client, tmp_path) -> None:
     """The cross-process flock, not just the in-process lock, must guard a job."""
 
@@ -251,11 +379,23 @@ def test_rescan_unknown_shard_is_rejected(client, make_job) -> None:
     assert client.post(f"/jobs/{job_id}/run", json={}).status_code == 200
 
 
-def test_rescan_failure_marks_parts_stale_not_silent(client, make_job, env) -> None:
+def test_failed_rescan_holds_last_published_counts(client, make_job, env) -> None:
+    """A rescan whose source is unreadable must not lose the published counts.
+
+    The last fully published snapshot stays queryable (marked as an incomplete
+    rescan) until the source recovers and the plan finishes; only then are the
+    new totals published, in one go.
+    """
+
     settings, data, _ = env
     job_id = make_job(["gw-a.log", "gw-b.log"])
     client.post(f"/jobs/{job_id}/run", json={})
-    (data / "gw-a.log").unlink()
+    baseline = client.get(f"/jobs/{job_id}/results").json()
+    assert baseline["rescan_incomplete"] is False
+
+    # Log rotation: gw-a gains one more api.example.com 5xx line.
+    path = data / "gw-a.log"
+    path.write_text(path.read_text() + "api.example.com 503\n", encoding="utf-8")
 
     body = client.post(
         f"/jobs/{job_id}/run",
@@ -265,7 +405,163 @@ def test_rescan_failure_marks_parts_stale_not_silent(client, make_job, env) -> N
         },
     ).json()
     assert body["job"]["shards"]["gw-a.log"]["stale_parts"] is True
-    # With no verified rescan, no partition may be published from stale parts.
+    assert body["job"]["pending_rescan"] == ["gw-a.log"]
+    assert body["job"]["status"] == "partial"
+    assert body["run"]["source_read_counts"] == {}
+
+    # The old counts are still served, flagged as an incomplete rescan.
+    held = client.get(f"/jobs/{job_id}/results").json()
+    assert held["rescan_incomplete"] is True
+    assert held["pending_rescan"] == ["gw-a.log"]
+    assert _strip_timestamps(held)["results"] == _strip_timestamps(baseline)["results"]
+
+    # Empty retries while the source is down keep holding and never complete.
+    again = client.post(f"/jobs/{job_id}/run", json={}).json()
+    assert again["job"]["status"] == "partial"
+    assert again["job"]["pending_rescan"] == ["gw-a.log"]
+    assert client.get(f"/jobs/{job_id}/results").json()["rescan_incomplete"] is True
+
+    # Source recovers: a plain empty run finishes the persisted plan and
+    # publishes the rotated totals in one go.
+    client.post(f"/jobs/{job_id}/sources/restore", json={"all": True})
+    final = client.post(f"/jobs/{job_id}/run", json={}).json()
+    assert final["job"]["status"] == "completed"
+    assert final["job"]["pending_rescan"] == []
+    assert final["run"]["source_read_counts"] == {"gw-a.log": 1}
+    done = client.get(f"/jobs/{job_id}/results").json()
+    assert done["rescan_incomplete"] is False
+    published = {
+        item["domain"]: (item["total_requests"], item["status_5xx"]) for item in done["results"]
+    }
+    assert published == {
+        "api.example.com": (6, 3),
+        "www.example.com": (3, 2),
+        "cdn.example.net": (2, 0),
+    }
+
+
+def test_interrupted_rescan_is_resumed_from_the_persisted_plan(client, make_job, env) -> None:
+    """Crash mid-rescan: an empty retry finishes the original rescan list.
+
+    Shards whose fresh snapshot was already persisted are reused; the rest are
+    scanned per the persisted plan. The job must not report completion while
+    any planned shard is still on its old snapshot.
+    """
+
+    settings, data, work = env
+    job_id = make_job(["gw-a.log", "gw-b.log", "gw-c.log"])
+    client.post(f"/jobs/{job_id}/run", json={})
+    state_path = work / "jobs" / job_id / "job.json"
+    before = json.loads(state_path.read_text())
+    parts_before = {
+        sid: {
+            p.name: p.read_bytes()
+            for p in (work / "jobs" / job_id / "parts" / sid).glob("*.json")
+        }
+        for sid in ("gw-a.log", "gw-b.log", "gw-c.log")
+    }
+
+    # Log rotation: every gateway gains one more api.example.com 5xx line.
+    for name in ("gw-a.log", "gw-b.log", "gw-c.log"):
+        path = data / name
+        path.write_text(path.read_text() + "api.example.com 503\n", encoding="utf-8")
+
+    # A rescan of all three is requested; the process dies after gw-a's fresh
+    # snapshot is persisted but before gw-b/gw-c are rescanned. Reconstruct
+    # that crashed state: gw-a keeps its NEW snapshot, gw-b/gw-c keep their OLD
+    # manifests and part files and stay on the persisted plan.
+    client.post(
+        f"/jobs/{job_id}/run",
+        json={"rescan_shards": ["gw-a.log", "gw-b.log", "gw-c.log"]},
+    )
+    crashed = json.loads(state_path.read_text())
+    crashed["status"] = "processing"
+    crashed["pending_rescan"] = ["gw-b.log", "gw-c.log"]
+    for sid in ("gw-b.log", "gw-c.log"):
+        crashed["shards"][sid] = before["shards"][sid]
+        crashed["parts"][sid] = before["parts"][sid]
+        part_dir = work / "jobs" / job_id / "parts" / sid
+        for part in part_dir.glob("*.json"):
+            part.unlink()
+        for name, content in parts_before[sid].items():
+            (part_dir / name).write_bytes(content)
+    state_path.write_text(json.dumps(crashed), encoding="utf-8")
+
+    # The empty retry resumes the plan: only gw-b/gw-c are read, exactly once.
+    resumed = client.post(f"/jobs/{job_id}/run", json={}).json()
+    assert any("interrupted" in warning for warning in resumed["run"]["warnings"])
+    assert resumed["run"]["source_read_counts"] == {"gw-b.log": 1, "gw-c.log": 1}
+    assert resumed["run"]["reread_shards"] == ["gw-b.log", "gw-c.log"]
+    assert resumed["run"]["reread_shard_numbers"] == [2, 3]
+    assert resumed["job"]["status"] == "completed"
+    assert resumed["job"]["pending_rescan"] == []
+
     results = client.get(f"/jobs/{job_id}/results").json()
-    assert results["results"] == []
-    assert results["job_status"] in {"blocked", "partial"}
+    assert results["rescan_incomplete"] is False
+    published = {
+        item["domain"]: (item["total_requests"], item["status_5xx"])
+        for item in results["results"]
+    }
+    assert published == {
+        "api.example.com": (9, 6),
+        "www.example.com": (4, 2),
+        "cdn.example.net": (3, 1),
+    }
+
+    # A further empty run is a no-op: nothing is read again.
+    follow_up = client.post(f"/jobs/{job_id}/run", json={}).json()
+    assert follow_up["run"]["source_read_counts"] == {}
+
+
+def test_new_domains_stay_pending_until_the_rescan_lands(client, make_job, env) -> None:
+    """Half-finished rescan: no piece of the new snapshot is published early."""
+
+    settings, data, _ = env
+    job_id = make_job(["gw-a.log", "gw-b.log"])
+    client.post(f"/jobs/{job_id}/run", json={})
+
+    # Rotation brings a brand-new domain on gw-a; gw-b is down for its rescan.
+    path = data / "gw-a.log"
+    path.write_text(path.read_text() + "newapi.example.com 200\n", encoding="utf-8")
+    body = client.post(
+        f"/jobs/{job_id}/run",
+        json={
+            "rescan_shards": ["gw-a.log", "gw-b.log"],
+            "fault_injection": [{"shard_id": "gw-b.log", "mode": "source_unavailable"}],
+        },
+    ).json()
+    assert body["job"]["pending_rescan"] == ["gw-b.log"]
+    assert body["job"]["status"] == "partial"
+
+    held = client.get(f"/jobs/{job_id}/results").json()
+    assert held["rescan_incomplete"] is True
+    # gw-a's new domain is not published early; it waits as pending.
+    assert "newapi.example.com" not in {item["domain"] for item in held["results"]}
+    assert "newapi.example.com" in held["pending"]
+    # Old domains keep their last published counts.
+    assert {
+        item["domain"]: (item["total_requests"], item["status_5xx"])
+        for item in held["results"]
+    } == {
+        "api.example.com": (5, 2),
+        "www.example.com": (3, 2),
+        "cdn.example.net": (2, 0),
+    }
+
+    # Once gw-b recovers, everything — including the new domain — lands at once.
+    client.post(f"/jobs/{job_id}/sources/restore", json={"all": True})
+    final = client.post(f"/jobs/{job_id}/run", json={}).json()
+    assert final["job"]["status"] == "completed"
+    done = client.get(f"/jobs/{job_id}/results").json()
+    assert done["rescan_incomplete"] is False
+    assert done["pending"] == []
+    published = {
+        item["domain"]: (item["total_requests"], item["status_5xx"])
+        for item in done["results"]
+    }
+    assert published == {
+        "api.example.com": (5, 2),
+        "www.example.com": (3, 2),
+        "cdn.example.net": (2, 0),
+        "newapi.example.com": (1, 0),
+    }

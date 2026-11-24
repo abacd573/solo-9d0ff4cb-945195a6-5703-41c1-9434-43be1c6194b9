@@ -63,6 +63,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "between runs) is repaired by re-reading only the owning sources before merge. "
             "A source that stays unreadable withholds its partitions instead of publishing "
             "a half sum; restore it and call `/run` again to retry.\n\n"
+            "**Rescan flow**: `rescan_shards` (e.g. after log rotation) is persisted as a "
+            "plan before any shard is read. If the run is interrupted or a source is "
+            "temporarily unreadable, `GET /results` keeps serving the last fully published "
+            "counts with `rescan_incomplete: true`, and later empty `/run` requests finish "
+            "exactly the remaining shards; the new totals are published in one go once the "
+            "plan is empty.\n\n"
             "Use `GET /sources` to list shard file names available to jobs."
         ),
         lifespan=lifespan,

@@ -104,7 +104,10 @@ class RunRequest(BaseModel):
         default_factory=list,
         description=(
             "Force a fresh read of these source shards (for rotated logs). "
-            "Their parts are rebuilt before merging; counted once per run."
+            "Their parts are rebuilt before merging; counted once per run. "
+            "The list is persisted: an interrupted or half-failed rescan is "
+            "finished by later runs (including empty requests), and the last "
+            "published counts are served until the whole plan lands."
         ),
     )
 
@@ -125,7 +128,7 @@ class FaultRecord(BaseModel):
 
 class SourceRead(BaseModel):
     shard_id: str
-    kind: str = Field(description="scan, retry_scan or repair")
+    kind: str = Field(description="scan, retry_scan, rescan or repair")
     success: bool
     error_type: str | None = None
     error: str | None = None
@@ -213,6 +216,15 @@ class JobState(BaseModel):
     )
     partitions: dict[str, PartitionState] = Field(default_factory=dict)
     simulated_unavailable_sources: list[str] = Field(default_factory=list)
+    pending_rescan: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Shards still owed a forced rescan, in job shard order. The list is "
+            "persisted before any scan starts and shrunk as each rescan succeeds, "
+            "so an interrupted or half-failed rescan is resumed by later runs "
+            "(including empty ones) until every listed shard has a fresh snapshot."
+        ),
+    )
     reread_shards: list[str] = Field(
         default_factory=list, description="Cumulative re-read shards across runs"
     )
@@ -274,6 +286,17 @@ class ResultsResponse(BaseModel):
     unscanned_shards: list[str] = Field(default_factory=list)
     reread_shards: list[str] = Field(default_factory=list)
     reread_shard_numbers: list[int] = Field(default_factory=list)
+    rescan_incomplete: bool = Field(
+        default=False,
+        description=(
+            "True while a requested rescan has not fully landed. Published "
+            "results are then the last complete snapshot, not the new counts."
+        ),
+    )
+    pending_rescan: list[str] = Field(
+        default_factory=list,
+        description="Shards still owed a fresh scan before new counts are published",
+    )
 
 
 class RestoreSourcesRequest(BaseModel):

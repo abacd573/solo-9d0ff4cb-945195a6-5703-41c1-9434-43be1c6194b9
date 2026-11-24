@@ -43,4 +43,17 @@ echo restored
 post "/jobs/$JOB_ID/run" '{}' | jq_like "{'status': d['job']['status'], 'reads': d['run']['source_read_counts']}"
 get "/jobs/$JOB_ID/results" | jq_like "[(r['domain'], r['total_requests'], r['status_5xx']) for r in d['results']]"
 
+say "rescan after log rotation, but gw-01 is temporarily unreadable"
+say "(the rescan plan is persisted; last published counts keep being served)"
+post "/jobs/$JOB_ID/run" '{"rescan_shards":["gw-01.log"],"fault_injection":[{"shard_id":"gw-01.log","mode":"source_unavailable"}]}' \
+  | jq_like "{'status': d['job']['status'], 'pending_rescan': d['job']['pending_rescan']}"
+get "/jobs/$JOB_ID/results" \
+  | jq_like "{'rescan_incomplete': d['rescan_incomplete'], 'pending_rescan': d['pending_rescan'], 'published': [(r['domain'], r['total_requests']) for r in d['results']]}"
+
+say "restore gw-01, then an EMPTY run finishes the persisted rescan plan"
+post "/jobs/$JOB_ID/sources/restore" '{"all":true}' >/dev/null
+echo restored
+post "/jobs/$JOB_ID/run" '{}' | jq_like "{'status': d['job']['status'], 'reads': d['run']['source_read_counts'], 'pending_rescan': d['job']['pending_rescan']}"
+get "/jobs/$JOB_ID/results" | jq_like "{'rescan_incomplete': d['rescan_incomplete'], 'published': [(r['domain'], r['total_requests'], r['status_5xx']) for r in d['results']]}"
+
 say "done: open $BASE_URL/docs"
